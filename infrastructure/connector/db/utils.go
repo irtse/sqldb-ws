@@ -61,7 +61,7 @@ func DeleteFieldInInjection(injection string, searchField string) string {
 }
 
 func GetKeyInInjection(injection string) ([]string, []string, []string, []string) {
-	injection = SQLInjectionProtector(injection)
+	injection = sqlLiteralGuard(injection)
 	ands := strings.Split(injection, "+")
 	keys := []string{}
 	beforeSeparators := []string{}
@@ -92,7 +92,7 @@ func GetKeyInInjection(injection string) ([]string, []string, []string, []string
 }
 
 func GetFieldInInjection(injection string, searchField string) (string, string, string) {
-	injection = SQLInjectionProtector(injection)
+	injection = sqlLiteralGuard(injection)
 	keys, vals, seps, ops := GetKeyInInjection(injection)
 	for i, k := range keys {
 		if k == searchField {
@@ -104,7 +104,7 @@ func GetFieldInInjection(injection string, searchField string) (string, string, 
 
 func FormatSQLRestrictionWhereInjection(injection string, schemaID string, getTypeAndLink func(string, string, string, func(string, string)) (string, string, string, string, string, error), special func(string, string)) string {
 	alterRestr := ""
-	injection = SQLInjectionProtector(injection)
+	injection = sqlLiteralGuard(injection) // each value is escaped/checked again in MakeSqlItem
 	ands := strings.Split(injection, "+")
 	for _, andUndecoded := range ands {
 		and, _ := url.QueryUnescape(fmt.Sprint(andUndecoded))
@@ -227,6 +227,11 @@ func makeTemporalSqlItem(typ string, key string, value string, operator string) 
 func MakeSqlItem(alterRestr string, typ string, foreignName string, key string, or string, operator string) (string, string, string, string) {
 	sql := or
 	sql = FormatForSQL(typ, sql)
+	if sql == "" && foreignName != "" && or != "" {
+		// text searched by name on a link column: FormatForSQL refuses an odd
+		// apostrophe for the column's numeric type ("O'Brien"), quote the raw value
+		sql = quoteGuarded(or)
+	}
 	if sql == "" {
 		return "", "", "", alterRestr
 	}
@@ -243,17 +248,19 @@ func MakeSqlItem(alterRestr string, typ string, foreignName string, key string, 
 		return key, operator, or, alterRestr
 	}
 	if foreignName != "" {
-		if _, err := strconv.ParseFloat(sql, 64); err == nil || strings.Contains(sql, "'") || strings.Contains(sql, "NULL") {
-			// numeric, already quoted or NULL: keep as is
-		} else {
-			sql = Quote(sql) // text searched on a link column (e.g. a user name): must be quoted
+		if _, err := strconv.ParseFloat(sql, 64); err == nil || strings.Contains(sql, "NULL") {
+			// numeric or NULL: keep as is
+		} else if !(strings.HasPrefix(sql, "'") && strings.HasSuffix(sql, "'") && len(sql) >= 2) {
+			// text searched on a link column (e.g. a user name): quote the raw value,
+			// FormatForSQL refuses an odd apostrophe on a numeric column type ("O'Brien")
+			if sql = quoteGuarded(or); sql == "" {
+				return "", "", "", alterRestr
+			}
 		}
 		if strings.Contains(sql, "%") {
 			// LIKE
 			subAlt := ""
-			ssql := strings.Split(strings.Trim(strings.ReplaceAll(strings.ReplaceAll(sql, "%", ""), "'", ""), " "), " ")
-
-			for _, s := range ssql {
+			for _, s := range likeWords(sql) {
 				if strings.ReplaceAll(s, " ", "") == "" {
 					continue
 				}
@@ -288,9 +295,7 @@ func MakeSqlItem(alterRestr string, typ string, foreignName string, key string, 
 		}
 		// LIKE
 		subAlt := ""
-
-		ssql := strings.Split(strings.Trim(strings.ReplaceAll(strings.ReplaceAll(sql, "%", ""), "'", ""), " "), " ")
-		for _, s := range ssql {
+		for _, s := range likeWords(sql) {
 			if strings.ReplaceAll(s, " ", "") == "" {
 				continue
 			}
@@ -488,6 +493,14 @@ func FormatSQLOrderBy(orderBy []string, ascDesc []string, verify func(string) bo
 	return order
 }
 
+// quoteGuarded quotes a value after the literal guard ("" when refused).
+func quoteGuarded(value string) string {
+	if v := sqlLiteralGuard(value); v != "" {
+		return Quote(v)
+	}
+	return ""
+}
+
 func FormatForSQL(datatype string, value interface{}) string {
 	if value == nil {
 		return ""
@@ -518,15 +531,46 @@ func FormatForSQL(datatype string, value interface{}) string {
 				if strings.Contains(fmt.Sprintf("%v", value), "()") {
 					return strings.Replace(SQLInjectionProtector(decodedValue), "'", "''", -1)
 				}
-				return Quote(SQLInjectionProtector(decodedValue))
+				return quoteGuarded(decodedValue)
 			}
 		}
 	}
 	if strings.Contains(strval, "%") {
 		decodedValue := fmt.Sprint(value)
-		return Quote(SQLInjectionProtector(decodedValue))
+		return quoteGuarded(decodedValue)
 	}
 	return SQLInjectionProtector(strval)
+}
+
+// sqlLiteralGuard checks a value that will end up inside a quoted SQL literal
+// (Quote doubles its apostrophes): an odd number of quotes is legit there
+// ("l'article", "O'Brien"), only the forbidden keywords/characters are refused.
+func sqlLiteralGuard(value string) string {
+	notAllowedChar := []string{"«", "#", "union", ";", "%23", "%3B", "%29", "{", "}", "%7b", "%7d"}
+	for _, char := range notAllowedChar {
+		if strings.Contains(strings.ToLower(value), char) {
+			log.Error().Msg("injection alert: not allowed " + char + " filter")
+			return ""
+		}
+	}
+	return value
+}
+
+// likeWords returns the words of a (possibly quoted) LIKE value: the wrapping
+// quotes and the % are removed, but an apostrophe inside a word is kept
+// ("'%l”article%'" -> ["l'article"]); callers escape each word again.
+func likeWords(sql string) []string {
+	v := strings.TrimSpace(sql)
+	if len(v) >= 2 && strings.HasPrefix(v, "'") && strings.HasSuffix(v, "'") {
+		v = strings.ReplaceAll(v[1:len(v)-1], "''", "'")
+	}
+	words := []string{}
+	for _, w := range strings.Split(strings.ReplaceAll(v, "%", ""), " ") {
+		if strings.TrimSpace(w) != "" {
+			words = append(words, w)
+		}
+	}
+	return words
 }
 
 func SQLInjectionProtector(injection string) string {
