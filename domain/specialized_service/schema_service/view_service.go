@@ -113,6 +113,13 @@ func (s *ViewService) TransformToGenericView(results utils.Results, tableName st
 					var m map[string]interface{}
 					b, _ := json.Marshal(v)
 					json.Unmarshal(b, &m)
+					if v.GetLink() > 0 {
+						// same paths as a regular view field, otherwise the front has no list
+						// to pick values from (filters on link / many-to-many fields stay empty)
+						f := models.ViewFieldModel{Type: utils.TransformType(v.Type)}
+						view_convertor.NewViewConvertor(s.Domain).ProcessLinkedSchema(&f, v, schema.Name, *schema)
+						m["action_path"], m["values_path"] = f.ActionPath, f.LinkPath
+					}
 					utils.ToMap(res[0]["schema"])[v.Name] = m
 					res[0]["order"] = append(res[0]["order"].([]interface{}), v.Name)
 				}
