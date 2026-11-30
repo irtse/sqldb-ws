@@ -18,4 +18,4 @@ RUN CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -ldflags="-w -s" .
 
 EXPOSE 8080
  
-ENTRYPOINT ["./sqldb-ws"]
+ENTRYPOINT ["./sqldb-ws"] 
