@@ -3,6 +3,7 @@ package schema_service
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	sch "sqldb-ws/domain/schema"
 	ds "sqldb-ws/domain/schema/database_resources"
@@ -76,6 +77,11 @@ func (s *SchemaFields) SpecializedCreateRow(record map[string]interface{}, table
 func (s *SchemaFields) SpecializedUpdateRow(results []map[string]interface{}, record map[string]interface{}) {
 	for _, r := range results {
 		s.Write(r, record, true)
+		// keep the in-memory registry in sync with the updated column (type, link_id...),
+		// otherwise views keep serving the field as it was at startup.
+		if schema, err := sch.GetSchemaByID(utils.ToInt64(r[ds.SchemaDBField])); err == nil {
+			schema.SetField(r)
+		}
 	}
 	s.AbstractSpecializedService.SpecializedUpdateRow(results, record)
 }
@@ -85,6 +91,9 @@ func (s *SchemaFields) Write(r map[string]interface{}, record map[string]interfa
 	if err != nil {
 		return nil, err
 	}
+	// the SQL column type may differ from the field type (link_add -> integer...):
+	// work on a copy so that r, registered below, keeps the field type.
+	record = maps.Clone(record)
 	if typ, ok := record[sm.TYPEKEY]; !ok || strings.Contains(utils.ToString(typ), "many") || schema.HasField(utils.ToString(record[sm.NAMEKEY])) {
 		return nil, fmt.Errorf("field already exists")
 	} else if utils.ToString(typ) == "url" || strings.Contains(utils.ToString(typ), "upload") {

@@ -61,11 +61,14 @@ func (t SchemaModel) SetField(field map[string]interface{}) SchemaModel {
 	} else {
 		CacheMutex.Lock()
 		defer CacheMutex.Unlock()
-		for _, f := range t.Fields {
-			if newField.Name != f.Name {
-				f = *newField
+		fields := make([]FieldModel, len(t.Fields))
+		copy(fields, t.Fields)
+		for i, f := range fields {
+			if newField.Name == f.Name {
+				fields[i] = *newField
 			}
 		}
+		t.Fields = fields
 	}
 	SchemaRegistry[t.Name] = t
 	return t
@@ -113,22 +116,23 @@ func (t SchemaModel) GetTypeAndLinkForField(name string, search string, operator
 		// join table: one column links back to t, the other(s) to the target.
 		if sch, err := GetSchemaByID(field.GetLink()); err == nil {
 			backKey := sch.backReferenceTo(t)
+			in, positive := splitNegation(operator)
 			if strings.Contains(name, ".") {
 				// explicit column of the join table, e.g. authors.authors.name~dupont
-				if sql, err := sch.nestedSqlItem(strings.Join(strings.Split(name, ".")[1:], "."), search, operator, onUpload); err == nil {
-					return "id", "(SELECT " + backKey + " FROM " + sch.Name + " WHERE " + sql + ")", "IN", "manytomany", "", nil
+				if sql, err := sch.nestedSqlItem(strings.Join(strings.Split(name, ".")[1:], "."), search, positive, onUpload); err == nil {
+					return "id", "(SELECT " + backKey + " FROM " + sch.Name + " WHERE " + sql + ")", in, "manytomany", "", nil
 				}
-			} else {
-				for _, f := range sch.Fields {
-					if f.GetLink() > 0 && t.GetID() != f.GetLink() {
-						target := ""
-						if fs, err := GetSchemaByID(f.GetLink()); err == nil {
-							target = fs.Name // allows matching on the target's name, not only its id
-						}
-						_, _, _, sql := db.MakeSqlItem("", f.Type, target, f.Name, search, operator)
-						return "id", "(SELECT " + backKey + " FROM " + sch.Name + " WHERE " + sql + ")", "IN", "manytomany", "", nil
-					}
+			} else if targetKey, target := sch.associatedReference(backKey); targetKey != nil {
+				// filter on the associated object itself (binary association n <-> m, no ternary)
+				all := "(SELECT " + backKey + " FROM " + sch.Name + ")"
+				switch strings.ToUpper(strings.TrimSpace(search)) {
+				case "NULL": // no associated object at all
+					return "id", all, "NOT IN", "manytomany", "", nil
+				case "NOT NULL": // at least one associated object
+					return "id", all, "IN", "manytomany", "", nil
 				}
+				_, _, _, sql := db.MakeSqlItem("", targetKey.Type, target, targetKey.Name, search, positive)
+				return "id", "(SELECT " + backKey + " FROM " + sch.Name + " WHERE " + sql + ")", in, "manytomany", "", nil
 			}
 		}
 		return name, search, operator, field.Type, foreign.Name, errors.New("can't filter many to many on this " + name + " field with value " + search)
@@ -136,8 +140,9 @@ func (t SchemaModel) GetTypeAndLinkForField(name string, search string, operator
 		if strings.Contains(name, ".") {
 			if sch, err := GetSchemaByID(field.GetLink()); err == nil {
 				if key := sch.backReferenceTo(t); key != "" {
-					if sql, err := sch.nestedSqlItem(strings.Join(strings.Split(name, ".")[1:], "."), search, operator, onUpload); err == nil {
-						return "id", "(SELECT " + key + " FROM " + sch.Name + " WHERE " + sql + ")", "IN", "onetomany", "", nil
+					in, positive := splitNegation(operator)
+					if sql, err := sch.nestedSqlItem(strings.Join(strings.Split(name, ".")[1:], "."), search, positive, onUpload); err == nil {
+						return "id", "(SELECT " + key + " FROM " + sch.Name + " WHERE " + sql + ")", in, "onetomany", "", nil
 					}
 				}
 			}
@@ -156,6 +161,36 @@ func (t SchemaModel) backReferenceTo(parent SchemaModel) string {
 		}
 	}
 	return "db" + parent.Name + "_id"
+}
+
+// splitNegation turns a negative operator on a relation into "NOT IN" + its positive
+// counterpart: "!=" / "not like" on a relation mean "no related row matches", not
+// "some related row differs". The positive operator is what nested levels receive,
+// so the negation is applied once, at the outermost relation.
+func splitNegation(operator string) (string, string) {
+	if strings.Contains(operator, "!=") {
+		return "NOT IN", "="
+	}
+	if strings.Contains(operator, "NOT LIKE") {
+		return "NOT IN", " LIKE "
+	}
+	return "IN", operator
+}
+
+// associatedReference returns, for a join table t, the column pointing to the
+// associated object (the link column that is not backKey) and that object's table.
+// Ternary associations are not supported: the first other link column is taken.
+func (t SchemaModel) associatedReference(backKey string) (*FieldModel, string) {
+	for _, f := range t.Fields {
+		if f.GetLink() > 0 && f.Name != backKey {
+			target := ""
+			if fs, err := GetSchemaByID(f.GetLink()); err == nil {
+				target = fs.Name // allows matching on the target's name, not only its id
+			}
+			return &f, target
+		}
+	}
+	return nil, ""
 }
 
 // nestedSqlItem resolves a (possibly dotted) sub key against t and returns the
