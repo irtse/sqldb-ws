@@ -4,9 +4,27 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
+
+var (
+	slowQueryOnce sync.Once
+	slowQueryMin  time.Duration
+)
+
+// slowQueryThreshold reads DB_SLOW_QUERY_MS once; 0 (default) disables the log.
+func slowQueryThreshold() time.Duration {
+	slowQueryOnce.Do(func() {
+		if ms, err := strconv.Atoi(os.Getenv("DB_SLOW_QUERY_MS")); err == nil && ms > 0 {
+			slowQueryMin = time.Duration(ms) * time.Millisecond
+		}
+	})
+	return slowQueryMin
+}
 
 func (db *Database) DeleteQueryWithRestriction(name string, restrictions map[string]interface{}, isOr bool) error {
 	if db == nil || db.Conn == nil {
@@ -280,6 +298,14 @@ func (db *Database) QueryAssociativeArray(query string) ([]map[string]interface{
 	if db == nil || db.Conn == nil {
 		db = Open(db)
 		defer db.Close()
+	}
+	if threshold := slowQueryThreshold(); threshold > 0 {
+		start := time.Now()
+		defer func() {
+			if d := time.Since(start); d >= threshold {
+				fmt.Printf("[SLOW SQL %v] %s\n", d.Round(time.Millisecond), query)
+			}
+		}()
 	}
 	rows, err := db.Conn.Query(query)
 	if err != nil {

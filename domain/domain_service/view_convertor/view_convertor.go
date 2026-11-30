@@ -19,6 +19,7 @@ import (
 type ViewConvertor struct {
 	Domain     utils.DomainITF
 	SchemaSeen map[string]map[string]interface{}
+	batch      *pageBatch // page-level preloaded data, read-only (may be nil)
 }
 
 func NewViewConvertor(domain utils.DomainITF) *ViewConvertor {
@@ -139,14 +140,20 @@ func (v *ViewConvertor) ProcessResultsConcurrently(schemas []*models.SchemaModel
 	channel := make(chan converted, len(results))
 	createdIds := history.GetCreatedAccessData(schema.ID, v.Domain)
 	isEmpty := v.Domain.GetEmpty()
+	recordSchemas := make([]*sm.SchemaModel, len(results))
 	for index, record := range results {
-		sch := schema
+		recordSchemas[index] = schema
 		if len(schemas) > 0 {
-			sch = v.SelectSchema(fmt.Sprintf("%v", record["source"]), schema, schemas)
+			recordSchemas[index] = v.SelectSchema(fmt.Sprintf("%v", record["source"]), schema, schemas)
 		}
+	}
+	// one query per linked table / per schema for the whole page instead of per row.
+	batch := v.preload(results, func(i int) *sm.SchemaModel { return recordSchemas[i] }, isEmpty)
+	for index, record := range results {
+		sch := recordSchemas[index]
 		// each goroutine gets its own domain copy (own DB query state) and its
 		// own convertor: the shared one would race on the SQL filters.
-		iso := &ViewConvertor{Domain: v.Domain.Isolated(), SchemaSeen: map[string]map[string]interface{}{}}
+		iso := &ViewConvertor{Domain: v.Domain.Isolated(), SchemaSeen: map[string]map[string]interface{}{}, batch: batch}
 		go func(index int, record utils.Record, sch *sm.SchemaModel) {
 			defer func() {
 				if err := recover(); err != nil {
@@ -285,8 +292,8 @@ func (d *ViewConvertor) ConvertRecordToView(l int, index int,
 	newOrder, vals := GetOrder(schema, record, vals, []string{}, d.Domain)
 	vals = d.GetFieldsFill(schema, vals)
 	return sm.ViewItemModel{
-		SharedTo:      d.Shared(*schema, utils.GetString(record, utils.SpecialIDParam), false, record),
-		SharedBy:      d.Shared(*schema, utils.GetString(record, utils.SpecialIDParam), true, record),
+		SharedTo:      d.sharedUsers(*schema, utils.GetString(record, utils.SpecialIDParam), false, record),
+		SharedBy:      d.sharedUsers(*schema, utils.GetString(record, utils.SpecialIDParam), true, record),
 		Values:        vals,
 		DataPaths:     datapath,
 		ValueShallow:  shallowVals,
@@ -302,7 +309,7 @@ func (d *ViewConvertor) ConvertRecordToView(l int, index int,
 		Synthesis:     synthesisPath,
 		MetaData:      d.getMetaData(l, record, schema),
 		SchemaID:      schema.ID,
-		New:           history.GetNew(utils.GetString(record, utils.SpecialIDParam), schema.ID, d.Domain),
+		New:           d.isNew(utils.GetString(record, utils.SpecialIDParam), schema.ID),
 	}, newOrder
 }
 
@@ -717,20 +724,47 @@ func (d *ViewConvertor) HandleManyField(record utils.Record, field sm.FieldModel
 
 func (d *ViewConvertor) HandleOneField(record utils.Record, field sm.FieldModel, link string, shallowVals map[string]interface{}) map[string]interface{} {
 	v := record.GetString(field.Name)
+	if row, known := d.batch.link(link, v); known {
+		if row != nil {
+			shallowVals[field.Name] = shallowLink(field, row)
+		}
+		return shallowVals
+	}
 	if r, err := d.Domain.GetDb().ClearQueryFilter().SelectQueryWithRestriction(link, map[string]interface{}{
 		utils.SpecialIDParam: v,
 	}, false); err == nil && len(r) > 0 {
-		ref := fmt.Sprintf("@%v:%v", field.Link, r[0][utils.SpecialIDParam])
-		shallowVals[field.Name] = utils.Record{
-			utils.SpecialIDParam: r[0][utils.SpecialIDParam],
-			sm.NAMEKEY:           r[0][sm.NAMEKEY],
-			"data_ref":           ref,
-		}
-		if _, ok := r[0][sm.LABELKEY]; ok {
-			shallowVals[field.Name].(utils.Record)[sm.LABELKEY] = r[0][sm.LABELKEY]
-		}
+		shallowVals[field.Name] = shallowLink(field, r[0])
 	}
 	return shallowVals
+}
+
+// shallowLink is the compact value shown for a link field.
+func shallowLink(field sm.FieldModel, row map[string]interface{}) utils.Record {
+	val := utils.Record{
+		utils.SpecialIDParam: row[utils.SpecialIDParam],
+		sm.NAMEKEY:           row[sm.NAMEKEY],
+		"data_ref":           fmt.Sprintf("@%v:%v", field.Link, row[utils.SpecialIDParam]),
+	}
+	if _, ok := row[sm.LABELKEY]; ok {
+		val[sm.LABELKEY] = row[sm.LABELKEY]
+	}
+	return val
+}
+
+// sharedUsers uses the page batch when it covers the row, else queries.
+func (d *ViewConvertor) sharedUsers(schema sm.SchemaModel, id string, from bool, record utils.Record) []string {
+	if users, ok := d.batch.shared(schema.ID, id, from); ok {
+		return users
+	}
+	return d.Shared(schema, id, from, record)
+}
+
+// isNew uses the page batch when it covers the row, else queries.
+func (d *ViewConvertor) isNew(id string, schemaID string) bool {
+	if n, ok := d.batch.isNew(schemaID, id); ok {
+		return n
+	}
+	return history.GetNew(id, schemaID, d.Domain)
 }
 
 func (d *ViewConvertor) ApplyCommandRow(record utils.Record, vals map[string]interface{}, params utils.Params) {
