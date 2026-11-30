@@ -269,7 +269,14 @@ func (db *Database) BuildUpdateQuery(tablename string, col string, value interfa
 	if col == "id" && fmt.Sprintf("%v", value) != "0" && fmt.Sprintf("%v", value) != "" && isUpdate {
 		db.SQLRestriction = "id=" + fmt.Sprintf("%v", value) + " "
 	}
-	if typ, ok := verify(col); ok && (!slices.Contains([]string{"NULL", "null", "'null'", ""}, FormatForSQL(strings.Split(typ, ":")[0], value)) || typ == "") {
+	typ, ok := verify(col)
+	formatted := FormatForSQL(strings.Split(typ, ":")[0], value)
+	if str, isStr := value.(string); isStr && str != "" && formatted == "" {
+		// a string is always written through Quote() below: the injection guard of
+		// FormatForSQL must not silently drop it ("d'eau (x())", "Union européenne", "{...}")
+		formatted = Quote(str)
+	}
+	if ok && (!slices.Contains([]string{"NULL", "null", "'null'", ""}, formatted) || typ == "") {
 		if value == nil || value == "" {
 			set += " " + col + " IS " + Quote(fmt.Sprintf("%v", value)) + ","
 			cols = append(cols, col)

@@ -141,9 +141,9 @@ func ImportPublication() {
 				file := strings.Split(data[i], "/")
 
 				if strings.Contains(data[45], "fin") {
-					model[mapped[i]] = strings.ReplaceAll(file[len(file)-1], "'", "''")
+					model[mapped[i]] = file[len(file)-1]
 				} else if model[mapped[i]] == nil || model[mapped[i]] == "" {
-					model[mapped[i]] = strings.ReplaceAll(file[len(file)-1], "'", "''")
+					model[mapped[i]] = file[len(file)-1]
 				}
 			} else if i == 48 {
 				file := strings.Split(data[i], "/")
@@ -309,13 +309,13 @@ func ImportPublication() {
 						model["authors"] = append(model["authors"].([]map[string]interface{}), map[string]interface{}{})
 					}
 					if len(model["authors"].([]map[string]interface{})) > y {
-						model["authors"].([]map[string]interface{})[y]["affiliation"] = strings.ReplaceAll(aff, "'", "''")
+						model["authors"].([]map[string]interface{})[y]["affiliation"] = aff
 					}
 
 				}
 			} else if len(data) > i {
 				if createDate, err := time.Parse("02/01/2006", data[i]); err != nil {
-					model[mapped[i]] = strings.ReplaceAll(data[i], "'", "''")
+					model[mapped[i]] = data[i] // quoted by CreateQuery: escaping here stored "''"
 				} else {
 					model[mapped[i]] = createDate
 				}
