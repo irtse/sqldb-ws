@@ -168,18 +168,23 @@ func (s *ViewService) TransformToView(schemas []*models.SchemaModel, record util
 			}
 			schemas = rschemas
 		}
-		keys, _, _, _ := connector.GetKeyInInjection(line)
-		if len(keys) > 0 {
+		if keys, _, seps, _ := connector.GetKeyInInjection(line); len(keys) > 0 {
 			rschemas := []*models.SchemaModel{}
-
 			for _, sch := range schemas {
-				for _, k := range keys {
-					if _, err := sch.GetField(k); err == nil {
-						rschemas = append(rschemas, sch)
-					}
+				if sch != nil && schemaMatchesFilterKeys(sch, keys, seps) && !slices.Contains(rschemas, sch) {
+					rschemas = append(rschemas, sch)
 				}
 			}
 			schemas = rschemas
+			// the main schema must also carry the filtered fields, otherwise its
+			// condition would be silently dropped and it would return every row.
+			if schema != nil && !schemaMatchesFilterKeys(schema, keys, seps) {
+				schema = nil
+				if len(schemas) > 0 {
+					schema = schemas[len(schemas)-1]
+					schemas = schemas[:len(schemas)-1]
+				}
+			}
 		}
 	}
 
@@ -520,4 +525,28 @@ func (s *ViewService) Sort(results []interface{}, p utils.Params) []interface{} 
 		names = append(names, fmt.Sprintf("%v", utils.ToMap(utils.ToMap(r)["values"])["name"]))
 	}
 	return results
+}
+
+// filterLinePseudoKeys are filter_line keys that are not schema fields.
+var filterLinePseudoKeys = []string{"type", "id", "id_scheme", ds.DestTableDBField, ds.SchemaDBField}
+
+// schemaMatchesFilterKeys reports whether a schema can honour a filter_line:
+// every AND group must contain at least one key whose root field
+// ("authors" for "authors.authors") exists on the schema.
+// seps[i] is "or" when key i is followed by another key of the same OR group.
+func schemaMatchesFilterKeys(sch *models.SchemaModel, keys []string, seps []string) bool {
+	groupOK := false
+	for i, k := range keys {
+		root := strings.Split(k, ".")[0]
+		if slices.Contains(filterLinePseudoKeys, root) || sch.HasField(root) {
+			groupOK = true
+		}
+		if i >= len(seps) || seps[i] != "or" { // end of an OR group
+			if !groupOK {
+				return false
+			}
+			groupOK = false
+		}
+	}
+	return true
 }

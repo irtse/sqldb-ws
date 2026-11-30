@@ -44,14 +44,7 @@ func DeleteFieldInInjection(injection string, searchField string) string {
 			continue
 		}
 		for _, or := range ors {
-			keyVal := []string{}
-			if strings.Contains(or, "<>~") {
-				keyVal = strings.Split(or, "<>~")
-			} else if strings.Contains(or, "~") {
-				keyVal = strings.Split(or, "~")
-			} else if strings.Contains(or, ":") {
-				keyVal = strings.Split(or, ":")
-			}
+			keyVal, _ := Compare(or)
 			if len(keyVal) != 2 {
 				continue
 			}
@@ -81,18 +74,7 @@ func GetKeyInInjection(injection string) ([]string, []string, []string, []string
 			continue
 		}
 		for i, or := range ors {
-			operator := "~"
-			keyVal := []string{}
-			if strings.Contains(or, "<>~") {
-				keyVal = strings.Split(or, "<>~")
-				operator = " NOT LIKE "
-			} else if strings.Contains(or, "~") {
-				keyVal = strings.Split(or, "~")
-				operator = " LIKE "
-			} else if strings.Contains(or, ":") {
-				keyVal = strings.Split(or, ":")
-				operator = "="
-			}
+			keyVal, operator := Compare(or)
 			if len(keyVal) != 2 {
 				continue
 			}
@@ -186,39 +168,60 @@ func FormatSQLRestrictionWhereInjection(injection string, schemaID string, getTy
 	return alterRestr
 }
 
-func Compare(or string) ([]string, string) {
-	operator := "~"
-	keyVal := []string{}
+// compareOperators maps filter-line tokens to SQL operators, longest tokens first
+// so that "<:" is never mistaken for "<" or ":".
+var compareOperators = []struct{ token, sql string }{
+	{"<>~", " NOT LIKE "},
+	{"~~", "~~"},
+	{"<:", "<="},
+	{">:", ">="},
+	{"<>", "!="},
+	{":", "="},
+	{"~", " LIKE "},
+	{"<", "<"},
+	{">", ">"},
+}
 
-	if strings.Contains(or, ":") {
-		keyVal = strings.Split(or, ":")
-		operator = "="
-	} else if strings.Contains(or, "<>~") {
-		keyVal = strings.Split(or, "<>~")
-		operator = " NOT LIKE "
-	} else if strings.Contains(or, "~~") {
-		keyVal = strings.Split(or, "~~")
-		operator = "~~"
-	} else if strings.Contains(or, "~") {
-		keyVal = strings.Split(or, "~")
-		operator = " LIKE "
-	} else if strings.Contains(or, "<>") {
-		keyVal = strings.Split(or, "<>")
-		operator = "!="
-	} else if strings.Contains(or, "<:") {
-		keyVal = strings.Split(or, "<:")
-		operator = "<="
-	} else if strings.Contains(or, ">:") {
-		keyVal = strings.Split(or, ">:")
-		operator = ">="
-	} else if strings.Contains(or, "<") {
-		keyVal = strings.Split(or, "<")
-		operator = "<"
-	} else if strings.Contains(or, ">") {
-		keyVal = strings.Split(or, ">")
-		operator = ">"
+// Compare splits "key<op>value" on the FIRST operator found: keys are plain
+// identifiers, so the value may freely contain ':', '<', '>' or '~'
+// (e.g. timestamps "2024-01-15T10:30:00", times "10:30").
+func Compare(or string) ([]string, string) {
+	idx := strings.IndexAny(or, "~:<>")
+	if idx < 0 {
+		return []string{}, "~"
 	}
-	return keyVal, operator
+	for _, op := range compareOperators {
+		if strings.HasPrefix(or[idx:], op.token) {
+			return []string{or[:idx], or[idx+len(op.token):]}, op.sql
+		}
+	}
+	return []string{}, "~"
+}
+
+// isTemporalType reports whether a field type is a date/time SQL type.
+func isTemporalType(typ string) bool {
+	t := strings.ToLower(typ)
+	return strings.Contains(t, "date") || strings.Contains(t, "time") || strings.Contains(t, "interval")
+}
+
+// makeTemporalSqlItem builds a comparison on a date/time column without LOWER()
+// (which does not exist for those types). A date-only value compared to a
+// timestamp column compares on the day (col::date), so "<: 2024-01-31" includes
+// the whole 31st and ": 2024-01-15" matches any hour of that day.
+func makeTemporalSqlItem(typ string, key string, value string, operator string) string {
+	t := strings.ToLower(typ)
+	if strings.Contains(operator, "LIKE") {
+		return "(" + key + "::text" + operator + Quote(SQLInjectionProtector("%"+strings.Trim(value, "%")+"%")) + ")"
+	}
+	v := strings.TrimSpace(value)
+	if strings.Contains(v, "()") || strings.ToUpper(v) == "CURRENT_TIMESTAMP" || strings.ToUpper(v) == "CURRENT_DATE" {
+		return key + " " + operator + " " + SQLInjectionProtector(v)
+	}
+	col := key
+	if strings.Contains(t, "timestamp") && len(v) == 10 {
+		col = key + "::date"
+	}
+	return col + " " + operator + " " + Quote(SQLInjectionProtector(v))
 }
 
 func MakeSqlItem(alterRestr string, typ string, foreignName string, key string, or string, operator string) (string, string, string, string) {
@@ -234,7 +237,17 @@ func MakeSqlItem(alterRestr string, typ string, foreignName string, key string, 
 		alterRestr += key + " " + operator + " " + sql
 		return key, operator, sql, alterRestr
 	}
+	if foreignName == "" && isTemporalType(typ) && !strings.Contains(sql, "NULL") {
+		item := makeTemporalSqlItem(typ, key, or, operator)
+		alterRestr += item
+		return key, operator, or, alterRestr
+	}
 	if foreignName != "" {
+		if _, err := strconv.ParseFloat(sql, 64); err == nil || strings.Contains(sql, "'") || strings.Contains(sql, "NULL") {
+			// numeric, already quoted or NULL: keep as is
+		} else {
+			sql = Quote(sql) // text searched on a link column (e.g. a user name): must be quoted
+		}
 		if strings.Contains(sql, "%") {
 			// LIKE
 			subAlt := ""

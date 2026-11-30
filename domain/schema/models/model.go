@@ -110,29 +110,34 @@ func (t SchemaModel) GetTypeAndLinkForField(name string, search string, operator
 		return name, search, operator, field.Type, "", nil
 	}
 	if strings.Contains(strings.ToUpper(field.Type), strings.ToUpper(MANYTOMANY.String())) {
+		// join table: one column links back to t, the other(s) to the target.
 		if sch, err := GetSchemaByID(field.GetLink()); err == nil {
-			for _, f := range sch.Fields {
-				if f.GetLink() > 0 && t.GetID() != f.GetLink() {
-					_, _, _, sql := db.MakeSqlItem("", f.Type, "", f.Name, search, operator)
-					return "id", "(SELECT db" + t.Name + "_id FROM " + sch.Name + " WHERE " + sql + " )", "IN", "manytomany", "", err
+			backKey := sch.backReferenceTo(t)
+			if strings.Contains(name, ".") {
+				// explicit column of the join table, e.g. authors.authors.name~dupont
+				if sql, err := sch.nestedSqlItem(strings.Join(strings.Split(name, ".")[1:], "."), search, operator, onUpload); err == nil {
+					return "id", "(SELECT " + backKey + " FROM " + sch.Name + " WHERE " + sql + ")", "IN", "manytomany", "", nil
+				}
+			} else {
+				for _, f := range sch.Fields {
+					if f.GetLink() > 0 && t.GetID() != f.GetLink() {
+						target := ""
+						if fs, err := GetSchemaByID(f.GetLink()); err == nil {
+							target = fs.Name // allows matching on the target's name, not only its id
+						}
+						_, _, _, sql := db.MakeSqlItem("", f.Type, target, f.Name, search, operator)
+						return "id", "(SELECT " + backKey + " FROM " + sch.Name + " WHERE " + sql + ")", "IN", "manytomany", "", nil
+					}
 				}
 			}
 		}
 		return name, search, operator, field.Type, foreign.Name, errors.New("can't filter many to many on this " + name + " field with value " + search)
 	} else if strings.Contains(strings.ToUpper(field.Type), strings.ToUpper(ONETOMANY.String())) {
 		if strings.Contains(name, ".") {
-			subKey := strings.Join(strings.Split(name, ".")[1:], ".")
 			if sch, err := GetSchemaByID(field.GetLink()); err == nil {
-				var key = ""
-				for _, f := range sch.Fields {
-					if f.GetLink() > 0 && t.GetID() == f.GetLink() {
-						key = f.Name
-					}
-				}
-				if key != "" {
-					if subKey, search, operator, typ, _, err := sch.GetTypeAndLinkForField(subKey, search, operator, onUpload); err == nil {
-						_, _, _, sql := db.MakeSqlItem("", typ, "", strings.Split(subKey, ".")[0], search, operator)
-						return "id", "(SELECT  " + key + " FROM " + sch.Name + " WHERE " + sql + ")", "IN", "onetomany", "", err
+				if key := sch.backReferenceTo(t); key != "" {
+					if sql, err := sch.nestedSqlItem(strings.Join(strings.Split(name, ".")[1:], "."), search, operator, onUpload); err == nil {
+						return "id", "(SELECT " + key + " FROM " + sch.Name + " WHERE " + sql + ")", "IN", "onetomany", "", nil
 					}
 				}
 			}
@@ -140,6 +145,32 @@ func (t SchemaModel) GetTypeAndLinkForField(name string, search string, operator
 		return name, search, operator, field.Type, foreign.Name, errors.New("can't filter one to many on this " + name + " field with value " + search)
 	}
 	return name, search, operator, field.Type, foreign.Name, nil
+}
+
+// backReferenceTo returns the column of t (a child or join table) that links
+// back to parent, defaulting to the conventional "db<parent>_id".
+func (t SchemaModel) backReferenceTo(parent SchemaModel) string {
+	for _, f := range t.Fields {
+		if f.GetLink() > 0 && f.GetLink() == parent.GetID() {
+			return f.Name
+		}
+	}
+	return "db" + parent.Name + "_id"
+}
+
+// nestedSqlItem resolves a (possibly dotted) sub key against t and returns the
+// SQL condition to put in t's WHERE clause, keeping the foreign table so that
+// a link column can be matched by name as well as by id.
+func (t SchemaModel) nestedSqlItem(subKey string, search string, operator string, onUpload func(string, string)) (string, error) {
+	key, search, operator, typ, foreign, err := t.GetTypeAndLinkForField(subKey, search, operator, onUpload)
+	if err != nil {
+		return "", err
+	}
+	_, _, _, sql := db.MakeSqlItem("", typ, foreign, strings.Split(key, ".")[0], search, operator)
+	if sql == "" {
+		return "", errors.New("empty condition for " + subKey)
+	}
+	return sql, nil
 }
 
 func (t SchemaModel) GetField(name string) (FieldModel, error) {
