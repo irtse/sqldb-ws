@@ -47,6 +47,8 @@ type DomainITF interface {
 
 	// Main accessor defined by DomainITF interface
 	SetOwn(own bool)
+
+	Isolated() DomainITF
 	IsOwn(checkPerm bool, force bool, method Method) bool
 	IsSuperAdmin() bool
 	IsShallowed() bool

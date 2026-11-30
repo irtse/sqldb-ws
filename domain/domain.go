@@ -86,6 +86,15 @@ func (d *SpecializedDomain) IsOwn(checkPerm bool, force bool, method utils.Metho
 
 func (d *SpecializedDomain) GetDb() *conn.Database { return d.Db }
 
+// Isolated returns a shallow copy of the domain owning its own query-filter
+// state (same connection pool) and its own Own/Empty/LowerRes flags, so that
+// concurrent goroutines don't overwrite each other's SQL restriction/union.
+func (d *SpecializedDomain) Isolated() utils.DomainITF {
+	cp := *d
+	cp.Db = d.Db.Clone()
+	return &cp
+}
+
 func (d *SpecializedDomain) SetDb(db *conn.Database) {
 	d.Db = db
 }

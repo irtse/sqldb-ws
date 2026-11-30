@@ -3,7 +3,7 @@ package schema_service
 import (
 	"encoding/json"
 	"fmt"
-	"runtime"
+	"runtime/debug"
 	"slices"
 	"sort"
 	filterserv "sqldb-ws/domain/domain_service/filter"
@@ -59,7 +59,6 @@ func (s *ViewService) GenerateQueryFilter(tableName string, innerestr ...string)
 }
 
 func (s *ViewService) TransformToGenericView(results utils.Results, tableName string, dest_id ...string) (res utils.Results) {
-	runtime.GOMAXPROCS(5)
 	params := s.Domain.GetParams().Copy()
 	schemas := []*models.SchemaModel{}
 	if len(results) == 1 && !utils.GetBool(results[0], "is_empty") && !s.Domain.IsShallowed() {
@@ -73,15 +72,32 @@ func (s *ViewService) TransformToGenericView(results utils.Results, tableName st
 			}
 		}
 	}
-	fmt.Println("SCH!!", schemas)
 	channel := make(chan utils.Record, len(results))
 	for _, record := range results {
-		go s.TransformToView(schemas, record, false, nil, params, channel, dest_id...)
+		// each goroutine works on its own domain copy: the DB query state
+		// (restriction, union, ...) and the Own/Empty flags are per-record.
+		iso := *s
+		iso.Domain = s.Domain.Isolated()
+		go func(record utils.Record) {
+			defer func() {
+				if r := recover(); r != nil {
+					fmt.Printf("panic in view transform: %v\n%s\n", r, debug.Stack())
+					channel <- nil
+				}
+			}()
+			iso.TransformToView(schemas, record, false, nil, params.Copy(), channel, dest_id...)
+		}(record)
 	}
 	for range results {
 		if rec := <-channel; rec != nil {
 			res = append(res, rec)
 		}
+	}
+	// keep the parent domain flags as they were set before goroutine isolation.
+	if len(results) > 0 {
+		last := results[len(results)-1]
+		s.Domain.SetOwn(last.GetBool("own_view"))
+		s.Domain.HandleRecordAttributes(last)
 	}
 	if len(res) > 0 && !s.Domain.GetEmpty() && !s.Domain.IsShallowed() {
 		for _, schema := range schemas {
@@ -163,6 +179,7 @@ func (s *ViewService) TransformToView(schemas []*models.SchemaModel, record util
 					schema = rschemas[len(rschemas)-1]
 					rschemas = rschemas[0:(len(rschemas) - 1)]
 				} else {
+					channel <- nil
 					return
 				}
 			}
@@ -187,8 +204,6 @@ func (s *ViewService) TransformToView(schemas []*models.SchemaModel, record util
 			}
 		}
 	}
-
-	fmt.Println("SCH", schema)
 
 	dp := domainParams.Copy()
 	if schema == nil {

@@ -3,7 +3,6 @@ package view_convertor
 import (
 	"fmt"
 	"net/url"
-	"runtime"
 	"runtime/debug"
 	"slices"
 	"sort"
@@ -132,29 +131,49 @@ func (v *ViewConvertor) transformFullView(schemas []*models.SchemaModel, results
 }
 
 func (v *ViewConvertor) ProcessResultsConcurrently(schemas []*models.SchemaModel, results utils.Results, schema *sm.SchemaModel, isWorkflow bool, view *sm.ViewModel, params utils.Params) {
-	const maxConcurrent = 5
-	runtime.GOMAXPROCS(maxConcurrent)
-	channel := make(chan sm.ViewItemModel, len(results))
-	defer close(channel)
-	go func() {
-		if err := recover(); err != nil {
-			fmt.Printf("panic occurred: %v\n%v\n", err, string(debug.Stack()))
-		}
-	}()
+	type converted struct {
+		index int
+		item  *sm.ViewItemModel
+		order []string
+	}
+	channel := make(chan converted, len(results))
 	createdIds := history.GetCreatedAccessData(schema.ID, v.Domain)
+	isEmpty := v.Domain.GetEmpty()
 	for index, record := range results {
 		sch := schema
 		if len(schemas) > 0 {
 			sch = v.SelectSchema(fmt.Sprintf("%v", record["source"]), schema, schemas)
 		}
-		go v.ConvertRecordToView(len(results), index, view, channel, record, sch, v.Domain.GetEmpty(), isWorkflow, params, createdIds)
+		// each goroutine gets its own domain copy (own DB query state) and its
+		// own convertor: the shared one would race on the SQL filters.
+		iso := &ViewConvertor{Domain: v.Domain.Isolated(), SchemaSeen: map[string]map[string]interface{}{}}
+		go func(index int, record utils.Record, sch *sm.SchemaModel) {
+			defer func() {
+				if err := recover(); err != nil {
+					fmt.Printf("panic occurred: %v\n%v\n", err, string(debug.Stack()))
+					channel <- converted{index: index}
+				}
+			}()
+			item, order := iso.ConvertRecordToView(len(results), index, record, sch, isEmpty, isWorkflow, params, createdIds)
+			channel <- converted{index: index, item: &item, order: order}
+		}(index, record, sch)
 	}
+	ordered := make([]converted, len(results))
 	for range results {
-		rec := <-channel
-		if !rec.IsEmpty {
-			rec = GetSharing(schema.ID, rec, v.Domain)
+		c := <-channel
+		ordered[c.index] = c
+	}
+	for _, c := range ordered {
+		if c.item == nil {
+			continue
 		}
-		view.Items = append(view.Items, rec)
+		if len(c.order) > 0 {
+			view.Order = c.order
+		}
+		if !c.item.IsEmpty {
+			*c.item = GetSharing(schema.ID, *c.item, v.Domain)
+		}
+		view.Items = append(view.Items, *c.item)
 	}
 }
 
@@ -223,9 +242,11 @@ func (v *ViewConvertor) createShallowedViewItem(record utils.Record, tableName s
 	return view
 }
 
-func (d *ViewConvertor) ConvertRecordToView(l int, index int, view *sm.ViewModel, channel chan sm.ViewItemModel,
+// ConvertRecordToView builds the view item of one record. It returns the item
+// and the field order computed for it (empty when unchanged).
+func (d *ViewConvertor) ConvertRecordToView(l int, index int,
 	record utils.Record, schema *sm.SchemaModel, isEmpty bool, isWorkflow bool, params utils.Params,
-	createdIds []string) {
+	createdIds []string) (sm.ViewItemModel, []string) {
 
 	vals, shallowVals, manyPathVals := make(map[string]interface{}), make(map[string]interface{}), make(map[string]string)
 	manyVals := make(map[string]utils.Results)
@@ -262,11 +283,8 @@ func (d *ViewConvertor) ConvertRecordToView(l int, index int, view *sm.ViewModel
 
 	d.ApplyCommandRow(record, vals, params)
 	newOrder, vals := GetOrder(schema, record, vals, []string{}, d.Domain)
-	if len(newOrder) > 0 {
-		view.Order = newOrder
-	}
 	vals = d.GetFieldsFill(schema, vals)
-	channel <- sm.ViewItemModel{
+	return sm.ViewItemModel{
 		SharedTo:      d.Shared(*schema, utils.GetString(record, utils.SpecialIDParam), false, record),
 		SharedBy:      d.Shared(*schema, utils.GetString(record, utils.SpecialIDParam), true, record),
 		Values:        vals,
@@ -285,7 +303,7 @@ func (d *ViewConvertor) ConvertRecordToView(l int, index int, view *sm.ViewModel
 		MetaData:      d.getMetaData(l, record, schema),
 		SchemaID:      schema.ID,
 		New:           history.GetNew(utils.GetString(record, utils.SpecialIDParam), schema.ID, d.Domain),
-	}
+	}, newOrder
 }
 
 func (s *ViewConvertor) getMetaData(l int, record utils.Record, schema *sm.SchemaModel) *sm.MetaData {

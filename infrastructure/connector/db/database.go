@@ -1,11 +1,12 @@
 package connector
 
 import (
-	"context"
 	"database/sql"
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
+	"sync"
 	"time"
 
 	_ "github.com/go-sql-driver/mysql"
@@ -161,12 +162,40 @@ func (d *Database) SetSQLRestriction(s string) {
 	d.SQLRestriction = s
 }
 
+var (
+	sharedMu   sync.Mutex
+	sharedConn *sql.DB
+)
+
+// envInt reads a positive integer from the environment, falling back to def.
+func envInt(key string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(key)); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+func sharedPool(driver string, url string) (*sql.DB, error) {
+	sharedMu.Lock()
+	defer sharedMu.Unlock()
+	if sharedConn != nil {
+		return sharedConn, nil
+	}
+	conn, err := sql.Open(driver, url)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetMaxOpenConns(envInt("DB_MAX_OPEN_CONNS", 25))
+	conn.SetMaxIdleConns(envInt("DB_MAX_IDLE_CONNS", 10))
+	conn.SetConnMaxLifetime(time.Duration(envInt("DB_CONN_MAX_LIFETIME_MIN", 30)) * time.Minute)
+	conn.SetConnMaxIdleTime(time.Duration(envInt("DB_CONN_MAX_IDLE_MIN", 5)) * time.Minute)
+	sharedConn = conn
+	return sharedConn, nil
+}
+
 func Open(beforeDB *Database) *Database {
-	if beforeDB != nil {
-		if beforeDB.Conn != nil {
-			return beforeDB
-		}
-		beforeDB.Close()
+	if beforeDB != nil && beforeDB.Conn != nil {
+		return beforeDB
 	}
 	db := &Database{Driver: os.Getenv("DBDRIVER")}
 	if !slices.Contains(drivers, db.Driver) {
@@ -185,29 +214,39 @@ func Open(beforeDB *Database) *Database {
 	)
 
 	var err error
-	db.Conn, err = sql.Open(db.Driver, db.Url)
+	db.Conn, err = sharedPool(db.Driver, db.Url)
 	if err != nil {
 		log.Error().Msgf("Error opening database: %v", err)
 		return nil
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
-		defer cancel()
-		select {
-		case <-ctx.Done():
-			if db != nil {
-				db.Close()
-			}
-		}
-	}()
 	return db
 }
 
+// Close releases the Database. The shared pool is never closed here: its
+// connections are returned to the pool automatically after each query.
+// A connection that is not the shared pool (e.g. injected in tests) is closed.
 func (db *Database) Close() {
-	if db != nil && db.Conn != nil {
+	if db == nil || db.Conn == nil {
+		return
+	}
+	sharedMu.Lock()
+	shared := db.Conn == sharedConn
+	sharedMu.Unlock()
+	if !shared {
 		db.Conn.Close()
 		db.Conn = nil
 	}
+}
+
+// Clone returns a copy of the Database with its own query-filter state,
+// sharing the same connection pool. Use it to query from another goroutine.
+func (db *Database) Clone() *Database {
+	if db == nil {
+		return Open(nil)
+	}
+	cp := *db
+	cp.SQLUnionAll = append([]string{}, db.SQLUnionAll...)
+	return &cp
 }
 
 func (db *Database) ClearQueryFilter() *Database {
